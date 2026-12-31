@@ -8,6 +8,8 @@ import io.modelbridge.spi.HttpResponse
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.nio.charset.StandardCharsets
@@ -40,6 +42,16 @@ class TraeAccountServiceTest {
         assertEquals("CN", request.headers["X-User-Region"])
         assertEquals("fixture-user", request.headers["X-Uid"])
         assertEquals("fixture-device", request.headers["x-device-id"])
+        assertEquals("Trae/fixture-version", request.headers["User-Agent"])
+        assertEquals("fixture-version", request.headers["x-app-version"])
+        assertEquals("fixture-version", request.headers["x-ide-version"])
+        assertNotNull(request.headers["x-app-version-code"])
+        assertEquals("icube-ai", request.headers["x-plugin-channel"])
+        assertEquals("6eefa01c-1036-4c7e-9ca5-d891f63bfcd8", request.headers["x-app-id"])
+        assertEquals("prod", request.headers["request-traffic-type"])
+        assertNotNull(request.headers["x-request-id"])
+        assertEquals(request.headers["x-request-id"], request.headers["x-trae-request-id"])
+        assertNotNull(request.headers["x-tt-trace-id"])
         assertEquals("""{"require_usage":true}""", request.body!!.toString(StandardCharsets.UTF_8))
     }
 
@@ -65,6 +77,7 @@ class TraeAccountServiceTest {
             .reply(200, """{"data":{"checked_in":true,"credits":20,"enable":true}}""")
             .reply(200, """{"data":{"checked_in":false,"credits":30,"enabled":true}}""")
             .reply(200, """{"code":0,"success":true,"status":"success"}""")
+            .reply(200, """{"data":{"checked_in":true,"credits":30,"enabled":true}}""")
         val registry = registry(http)
 
         val already = registry.checkIn(trae())
@@ -72,9 +85,81 @@ class TraeAccountServiceTest {
 
         assertEquals("今日已签到", already.message)
         assertEquals("签到成功", fresh.message)
-        assertEquals(3, http.requests.size)
+        assertEquals(4, http.requests.size)
         assertTrue(http.requests[0].url.endsWith("/checkin_credits/status"))
+        assertTrue(http.requests[1].url.endsWith("/checkin_credits/status"))
         assertTrue(http.requests[2].url.endsWith("/checkin_credits/claim"))
+        assertTrue(http.requests[3].url.endsWith("/checkin_credits/status"))
+    }
+
+    @Test
+    fun `checkin is unconfirmed when post-claim status still not checked`() = runTest {
+        val http = ScriptedHttp()
+            .reply(200, """{"data":{"checked_in":false,"enable":true}}""")
+            .reply(200, """{"code":0,"success":true}""")
+            .reply(200, """{"data":{"checked_in":false,"enable":true}}""")
+        val registry = registry(http)
+
+        val result = registry.checkIn(trae())
+
+        assertFalse(result.ok)
+        assertTrue(result.message.contains("回查未确认"))
+        assertEquals(3, http.requests.size)
+    }
+
+    @Test
+    fun `checkin retries 9074 with fresh device id and succeeds after reverify`() = runTest {
+        val http = ScriptedHttp()
+            .reply(200, """{"data":{"checked_in":false,"enable":true}}""")
+            .reply(200, """{"code":9074,"msg":"device fingerprint rejected"}""")
+            .reply(200, """{"code":0,"success":true}""")
+            .reply(200, """{"data":{"checked_in":true,"enable":true}}""")
+        val sleeps = mutableListOf<Long>()
+        val devices = ArrayDeque(listOf("1111111111111111", "2222222222222222"))
+        val registry = registry(http, sleep = { sleeps += it }, nextDeviceId = { devices.removeFirst() })
+
+        val result = registry.checkIn(trae())
+
+        assertTrue(result.ok)
+        assertEquals("签到成功", result.message)
+        assertEquals(listOf(1500L), sleeps)
+        val claimDevices = http.requests.filter { it.url.endsWith("/claim") }.map { it.headers["x-device-id"] }
+        assertEquals(listOf("fixture-device", "1111111111111111"), claimDevices)
+        assertNotEquals(claimDevices[0], claimDevices[1])
+    }
+
+    @Test
+    fun `checkin bounds 9074 retries at two extra attempts`() = runTest {
+        val http = ScriptedHttp()
+            .reply(200, """{"data":{"checked_in":false,"enable":true}}""")
+            .reply(200, """{"code":9074}""")
+            .reply(200, """{"code":9074}""")
+            .reply(200, """{"code":9074}""")
+        val sleeps = mutableListOf<Long>()
+        val devices = ArrayDeque(listOf("1111111111111111", "2222222222222222"))
+        val registry = registry(http, sleep = { sleeps += it }, nextDeviceId = { devices.removeFirst() })
+
+        val result = registry.checkIn(trae())
+
+        assertFalse(result.ok)
+        assertTrue(result.message.contains("9074"))
+        assertEquals(listOf(1500L, 2500L), sleeps)
+        assertEquals(3, http.requests.count { it.url.endsWith("/claim") })
+    }
+
+    @Test
+    fun `checkin maps 20101 and 1001 to credential expired`() = runTest {
+        for (code in listOf(1001, 20101)) {
+            val http = ScriptedHttp()
+                .reply(200, """{"data":{"checked_in":false,"enable":true}}""")
+                .reply(200, """{"code":$code,"msg":"session expired"}""")
+            val registry = registry(http)
+
+            val result = registry.checkIn(trae())
+
+            assertFalse(result.ok)
+            assertEquals("凭证已失效，需要重新登录", result.message)
+        }
     }
 
     @Test
@@ -91,17 +176,24 @@ class TraeAccountServiceTest {
         assertTrue(http.requests.isEmpty())
     }
 
-    private fun registry(http: ScriptedHttp) = AccountServiceRegistry(
+    private fun registry(
+        http: ScriptedHttp,
+        sleep: suspend (Long) -> Unit = {},
+        nextDeviceId: () -> String = { "9999999999999999" },
+    ) = AccountServiceRegistry(
         services = listOf(
             TraeAccountService(
                 http = http,
                 material = TraeRequestMaterial(
                     appVersion = "fixture-version",
+                    versionCode = "fixture-code",
                     deviceBrand = "fixture-brand",
                     osVersion = "fixture-os",
                     deviceId = "fixture-device",
                 ),
                 clockMillis = { NOW },
+                sleep = sleep,
+                nextDeviceId = nextDeviceId,
             ),
         ),
         clockMillis = { NOW },
